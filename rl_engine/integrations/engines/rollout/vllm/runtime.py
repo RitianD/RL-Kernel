@@ -564,7 +564,10 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
 
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
-    if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+    if (
+        not _npu_available()
+        and plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    ):
         os.environ["VLLM_ATTENTION_BACKEND"] = (
             "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
         )
@@ -1985,19 +1988,27 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     if _npu_available():
-        if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
-            raise RuntimeError("strict Ascend rollout attention is not supported")
-        if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
-            from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+        restore_attention = None
+        try:
+            if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+                from .ascend_attention import install_ascend_attention
 
-            gemm = DetGemmAscendOp()
-            _patch_qwen_lm_head_padding()
-            _patch_strict_lm_head_linear(det_gemm=gemm)
-            _patch_qwen_compute_logits(integration)
-            _patch_sampler(integration, strict_linear_logp=True)
-        if plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
-            _patch_qwen_ffn(integration)
-        set_active_integration("vllm", integration)
+                restore_attention = install_ascend_attention(integration)
+            if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
+                from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+                gemm = DetGemmAscendOp()
+                _patch_qwen_lm_head_padding()
+                _patch_strict_lm_head_linear(det_gemm=gemm)
+                _patch_qwen_compute_logits(integration)
+                _patch_sampler(integration, strict_linear_logp=True)
+            if plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
+                _patch_qwen_ffn(integration)
+            set_active_integration("vllm", integration)
+        except Exception:
+            if restore_attention is not None:
+                restore_attention()
+            raise
         return integration
 
     set_active_integration("vllm", integration)
