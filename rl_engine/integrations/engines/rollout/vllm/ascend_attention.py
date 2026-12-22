@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Instance-local Ascend Qwen3 hooks for strict eager rollout."""
+"""Instance-local Ascend Qwen3 hooks for strict rollout."""
 
 from __future__ import annotations
 
@@ -21,6 +21,17 @@ from rl_engine.integrations.common.operators import (
 from .adapter import VllmIntegration
 
 
+def _capturing():
+    probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+    if probe is not None and probe():
+        return True
+    try:
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    except ImportError:
+        return False
+    return bool(_EXTRA_CTX.capturing)
+
+
 class AscendRolloutAttention:
     backend_id = "rlkernel.ascend.deterministic_attention"
 
@@ -31,14 +42,20 @@ class AscendRolloutAttention:
     def __call__(self, impl, query, key, value, kv_cache, attn_metadata, output):
         # vLLM-Ascend forward() already called reshape_and_cache exactly once.
         del key, value
-        is_capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
-        if torch._dynamo.is_compiling() or (is_capturing is not None and is_capturing()):
-            raise RuntimeError("Ascend Attention R requires enforce_eager=True")
+        capture = torch._dynamo.is_compiling() or _capturing()
+        if capture and (
+            not getattr(impl, "_rl_decode_graph", False)
+            or getattr(getattr(attn_metadata, "attn_state", None), "name", None) != "DecodeOnly"
+            or getattr(attn_metadata, "max_query_len", None) != 1
+        ):
+            raise RuntimeError(
+                "only FULL_DECODE_ONLY capture is supported, otherwise use enforce_eager=True"
+            )
         if not _is_npu_tensor(query) or query.dtype != torch.bfloat16:
             raise RuntimeError("Ascend Attention R requires BF16 NPU tensors")
         if query.shape[1:] != (impl.num_heads, impl.head_size):
             raise ValueError("unexpected Ascend query head layout")
-        if attn_metadata is None or attn_metadata.num_actual_tokens == 0:
+        if not capture and (attn_metadata is None or attn_metadata.num_actual_tokens == 0):
             self.provenance = {"profile_only": True}
             return output.zero_()
         result = paged_dense_attention(
@@ -50,7 +67,12 @@ class AscendRolloutAttention:
             num_kv_heads=impl.num_kv_heads,
             scale=float(impl.scale),
             use_bnsd=impl.use_bnsd_kv_cache,
+            graph_decode=capture,
         )
+        if capture:
+            # Capturing a graph is not evidence of a real replay.
+            self.provenance = {"profile_only": True, "graph_decode": True}
+            return result
         self.provenance = {
             "actual_backend": self.backend_id,
             "runtime_platform": "npu",
@@ -69,7 +91,9 @@ def _validate_impl(impl: Any, backend_cls: type) -> None:
         raise RuntimeError("strict Ascend attention requires the dense AscendAttentionBackendImpl")
     config = impl.vllm_config
     if not config.model_config.enforce_eager:
-        raise RuntimeError("Ascend Attention R requires enforce_eager=True for dynamic KV lengths")
+        mode = getattr(getattr(config, "compilation_config", None), "cudagraph_mode", None)
+        if getattr(mode, "name", mode) != "FULL_DECODE_ONLY":
+            raise RuntimeError("Ascend Attention R requires FULL_DECODE_ONLY or enforce_eager=True")
     if getattr(config, "kv_transfer_config", None) is not None:
         raise RuntimeError("strict Ascend attention does not support disaggregated KV transfer")
     if getattr(config, "speculative_config", None) is not None:
@@ -121,6 +145,7 @@ def _bind_layer(layer, backend_cls, linear_classes, gemm, integration):
     for projection in (layer.qkv_proj, layer.o_proj):
         projection.skip_weight_nz_conversion = True
         projection.forward = MethodType(project, projection)
+    impl._rl_decode_graph = not impl.vllm_config.model_config.enforce_eager
     impl.forward_impl = MethodType(compute, impl)
 
 
